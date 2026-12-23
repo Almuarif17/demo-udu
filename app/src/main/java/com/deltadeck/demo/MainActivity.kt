@@ -9,7 +9,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         setContentView(
             TextView(this).apply {
-                text = "UDU demo v1.0.0"
+                text = "UDU demo v1.0.1"
             }
         )
     }
