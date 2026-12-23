@@ -1,0 +1,75 @@
+# demo-udu — Day-2 proof: runs the FULL patch loop on GitHub's free computers.
+# No Android SDK, no signing keys needed. Proves: Actions + patches + Releases + update.json.
+# Trigger: tap "Run workflow" on your phone (Actions tab) — that tap IS the DeltaDeck test later.
+name: prove-loop
+on:
+  workflow_dispatch:
+    inputs:
+      version_name: { required: false, type: string, default: "0.0.2" }
+      version_code: { required: false, type: string, default: "2" }
+  push: { tags: ["v0.*"] }
+permissions: { contents: write }
+jobs:
+  prove:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install bsdiff (same tool delta-publish uses)
+        run: sudo apt-get update -y && sudo apt-get install -y bsdiff
+      - name: Make fake v1 + v2 app binaries (20 MB, ~500 KB changes)
+        run: |
+          python3 - <<'PY'
+          import random
+          random.seed(7)
+          size = 20*1024*1024
+          v1 = bytearray(random.randbytes(size))
+          v2 = bytearray(v1)
+          for _ in range(300*1024):
+              i = random.randrange(size); v2[i] = random.randrange(256)
+          v2 += random.randbytes(200*1024)
+          open('/tmp/demo-v1.apk','wb').write(v1)
+          open('/tmp/demo-v2.apk','wb').write(v2)
+          print(f"v1={len(v1)} v2={len(v2)}")
+          PY
+      - name: Compute + VERIFY patch (fail closed, like production)
+        run: |
+          bsdiff /tmp/demo-v1.apk /tmp/demo-v2.apk /tmp/patch.bin
+          bspatch /tmp/demo-v1.apk /tmp/rebuilt.apk /tmp/patch.bin
+          test "$(sha256sum /tmp/demo-v2.apk | awk '{print $1}')" = "$(sha256sum /tmp/rebuilt.apk | awk '{print $1}')" \
+            && echo "VERIFY PASS" || (echo "VERIFY FAIL" && exit 1)
+          ls -lh /tmp/demo-v2.apk /tmp/patch.bin
+          echo "PATCH_BYTES=$(stat -c%s /tmp/patch.bin)" >> "$GITHUB_ENV"
+          echo "FULL_BYTES=$(stat -c%s /tmp/demo-v2.apk)" >> "$GITHUB_ENV"
+          echo "PATCH_SHA=$(sha256sum /tmp/patch.bin | awk '{print $1}')" >> "$GITHUB_ENV"
+          echo "FULL_SHA=$(sha256sum /tmp/demo-v2.apk | awk '{print $1}')" >> "$GITHUB_ENV"
+      - name: Build update.json + publish Release
+        env:
+          GH_TOKEN: "${{ github.token }}"
+        run: |
+          TAG="v${{ inputs.version_name || '0.0.2' }}"
+          python3 -c "
+          import json
+          m = {'schemaVersion': 2, 'packageName': 'com.deltadeck.demo',
+               'versionName': '${{ inputs.version_name || '0.0.2' }}',
+               'versionCode': int('${{ inputs.version_code || '2' }}'),
+               'releaseTag': '$TAG',
+               'fullApk': {'url': 'https://github.com/Almuarif17/demo-udu/releases/download/$TAG/demo-full.apk',
+                           'sha256': '$FULL_SHA', 'size': int('$FULL_BYTES')},
+               'patches': [{'fromTag': 'v0.0.1', 'fromVersionCode': 1,
+                            'url': 'https://github.com/Almuarif17/demo-udu/releases/download/$TAG/patch.bin',
+                            'sha256': '$PATCH_SHA', 'size': int('$PATCH_BYTES'), 'format': 'bsdiff'}]}
+          json.dump(m, open('/tmp/update.json','w'), indent=2); print(open('/tmp/update.json').read())"
+          cp /tmp/demo-v2.apk /tmp/demo-full.apk
+          gh release create "$TAG" --title "demo-udu $TAG (proof)" \
+            --notes "Proof release: patch + full + update.json, all built free on GitHub." \
+            /tmp/demo-full.apk /tmp/patch.bin /tmp/update.json || \
+          gh release upload "$TAG" /tmp/demo-full.apk /tmp/patch.bin /tmp/update.json --clobber
+          gh release view "$TAG" --json assets --jq '.assets[].name'
+      - name: Summary card
+        run: |
+          PCT=$(python3 -c "print(round(100*(1-$PATCH_BYTES/$FULL_BYTES),1))")
+          { echo "## ✅ Proof loop done"; echo "";
+            echo "| Asset | Size |"; echo "|---|---|";
+            echo "| Full | $FULL_BYTES bytes |";
+            echo "| Patch | $PATCH_BYTES bytes (**$PCT% smaller**) |"; } >> "$GITHUB_STEP_SUMMARY"
