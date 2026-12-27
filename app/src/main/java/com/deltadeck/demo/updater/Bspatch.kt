@@ -3,35 +3,48 @@ package com.deltadeck.demo.updater
 import java.io.ByteArrayOutputStream
 
 /**
- * Pure-Kotlin BSDIFF42 patch applier (no JNI/NDK).
+ * Pure-Kotlin BSDIFF40/BSDIFF42 patch applier (no JNI/NDK).
  *
- * Layout: 32-byte header ("BSDIFF42" magic, then three signed-64 big-endian
- * offsets: control length, diff length, new-file length), followed by the
- * control, diff and extra sections. Each section may be raw or
- * bzip2-compressed (the standard `bsdiff` tool compresses them); a section
- * starting with "BZh[1-9]" is decompressed with the built-in pure-Kotlin
- * bzip2 decoder below.
+ * Layout: 32-byte header (magic, then three signed-64 offsets: control
+ * length, diff length, new-file length), followed by the control, diff and
+ * extra sections. Each section may be raw or bzip2-compressed (the standard
+ * `bsdiff` tool compresses them); a section starting with "BZh[1-9]" is
+ * decompressed with the built-in pure-Kotlin bzip2 decoder below.
+ *
+ * Integers are sign-magnitude int64, dispatched by magic: BSDIFF40 is
+ * little-endian (sign in the 0x80 bit of byte 7), BSDIFF42 is big-endian
+ * (sign in the 0x80 bit of byte 0).
  *
  * Control blocks are 24 bytes: three signed-64 values (x, y, z) meaning
  * "copy x bytes from old adding diff bytes, then y bytes from extra, then
- * seek old position by z". Every offset/length is bounds-checked and any
- * violation fails closed with an IllegalArgumentException.
+ * seek old position by z". Classic bspatch semantics: an old byte whose
+ * index is outside [0, oldLen) contributes 0. Every other offset/length is
+ * bounds-checked and any violation fails closed with an
+ * IllegalArgumentException.
  */
 object Bspatch {
     const val MAX_PATCH_BYTES: Int = 32 * 1024 * 1024
     const val MAX_OUTPUT_BYTES: Long = 512L * 1024 * 1024
 
-    private val MAGIC = byteArrayOf('B'.code.toByte(), 'S'.code.toByte(), 'D'.code.toByte(), 'I'.code.toByte(), 'F'.code.toByte(), 'F'.code.toByte(), '4'.code.toByte(), '2'.code.toByte())
+    private val MAGIC_PREFIX = byteArrayOf('B'.code.toByte(), 'S'.code.toByte(), 'D'.code.toByte(), 'I'.code.toByte(), 'F'.code.toByte(), 'F'.code.toByte(), '4'.code.toByte())
 
     fun apply(old: ByteArray, patch: ByteArray): ByteArray {
         if (patch.size > MAX_PATCH_BYTES) throw IllegalArgumentException("patch exceeds size cap")
         if (patch.size < 32) throw IllegalArgumentException("patch too small")
-        for (i in MAGIC.indices) {
-            if (patch[i] != MAGIC[i]) throw IllegalArgumentException("bad magic")
+        for (i in MAGIC_PREFIX.indices) {
+            if (patch[i] != MAGIC_PREFIX[i]) throw IllegalArgumentException("bad magic")
         }
-        val ctrlLen = decodeOfft(patch, 8)
-        val diffLen = decodeOfft(patch, 16)
-        val newLen = decodeOfft(patch, 24)
+        val littleEndian = when (patch[7]) {
+            '0'.code.toByte() -> true
+            '2'.code.toByte() -> false
+            else -> throw IllegalArgumentException("bad magic")
+        }
+        fun offt(bytes: ByteArray, offset: Int): Long {
+            return if (littleEndian) decodeOfftLe(bytes, offset) else decodeOfft(bytes, offset)
+        }
+        val ctrlLen = offt(patch, 8)
+        val diffLen = offt(patch, 16)
+        val newLen = offt(patch, 24)
         if (ctrlLen < 0 || diffLen < 0) throw IllegalArgumentException("negative section length")
         if (newLen < 0 || newLen > MAX_OUTPUT_BYTES) throw IllegalArgumentException("output exceeds size cap")
         if (ctrlLen > patch.size.toLong() || diffLen > patch.size.toLong()) {
@@ -56,22 +69,22 @@ object Bspatch {
 
         while (newPos < newLen) {
             if (ctrlPos + 24 > ctrl.size) throw IllegalArgumentException("truncated control block")
-            val x = decodeOfft(ctrl, ctrlPos)
-            val y = decodeOfft(ctrl, ctrlPos + 8)
-            val z = decodeOfft(ctrl, ctrlPos + 16)
+            val x = offt(ctrl, ctrlPos)
+            val y = offt(ctrl, ctrlPos + 8)
+            val z = offt(ctrl, ctrlPos + 16)
             ctrlPos += 24
             if (x < 0 || y < 0) throw IllegalArgumentException("negative copy length")
-            if (oldPos < 0 || x > oldLen - oldPos) throw IllegalArgumentException("copy from old out of bounds")
             if (x > newLen - newPos) throw IllegalArgumentException("output overflow")
             if (x > diff.size.toLong() - diffPos) throw IllegalArgumentException("diff block overrun")
             var i = 0L
             while (i < x) {
-                val a = old[(oldPos + i).toInt()]
+                val idx = addOldPos(oldPos, i)
+                val a: Byte = if (idx >= 0 && idx < oldLen) old[idx.toInt()] else 0
                 val b = diff[diffPos + i.toInt()]
                 out[(newPos + i).toInt()] = (a + b).toByte()
                 i++
             }
-            oldPos += x
+            oldPos = addOldPos(oldPos, x)
             diffPos += x.toInt()
             newPos += x
             if (y > extra.size.toLong() - extraPos) throw IllegalArgumentException("extra block overrun")
@@ -79,8 +92,7 @@ object Bspatch {
             System.arraycopy(extra, extraPos, out, newPos.toInt(), y.toInt())
             extraPos += y.toInt()
             newPos += y
-            oldPos += z
-            if (oldPos < 0 || oldPos > oldLen) throw IllegalArgumentException("old position out of bounds")
+            oldPos = addOldPos(oldPos, z)
         }
         if (newPos != newLen) throw IllegalArgumentException("output length mismatch")
         return out
@@ -103,6 +115,26 @@ object Bspatch {
             value = (value shl 8) or (bytes[offset + i].toLong() and 0xFFL)
         }
         return if (bytes[offset].toInt() and 0x80 != 0) -value else value
+    }
+
+    /** Signed-64 little-endian with the sign in the top bit of the last byte (0x80). */
+    internal fun decodeOfftLe(bytes: ByteArray, offset: Int): Long {
+        if (offset < 0 || offset + 8 > bytes.size) throw IllegalArgumentException("offt out of bounds")
+        var value = 0L
+        for (i in 7 downTo 0) {
+            val b = bytes[offset + i].toInt() and 0xFF
+            val masked = if (i == 7) b and 0x7F else b
+            value = (value shl 8) or masked.toLong()
+        }
+        return if (bytes[offset + 7].toInt() and 0x80 != 0) -value else value
+    }
+
+    private fun addOldPos(a: Long, b: Long): Long {
+        try {
+            return Math.addExact(a, b)
+        } catch (e: ArithmeticException) {
+            throw IllegalArgumentException("old position overflow")
+        }
     }
 }
 
