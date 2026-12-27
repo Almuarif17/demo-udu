@@ -40,6 +40,14 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+      - name: Inject dispatch version into app version
+        env:
+          VN: ${{ steps.version.outputs.version_name }}
+          VC: ${{ inputs.version_code }}
+        run: |
+          sed -i "s/versionCode = [0-9][0-9]*/versionCode = $VC/" app/build.gradle.kts
+          sed -i "s/versionName = \"[^\"]*\"/versionName = \"$VN\"/" app/build.gradle.kts
+          grep -nE "versionCode|versionName" app/build.gradle.kts
       - name: Build signed APK
         run: ./gradlew :app:assembleRelease --no-daemon
       - name: Upload APK artifact for publish job
