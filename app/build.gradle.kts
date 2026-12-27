@@ -65,3 +65,8 @@ android {
         jvmTarget = "17"
     }
 }
+
+dependencies {
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("androidx.core:core-ktx:1.13.1")
+}
